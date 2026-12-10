@@ -34,6 +34,7 @@ import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import { formatTokens } from "@t3tools/shared/usageFormat";
 
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
+import { CodexAccountFailover } from "../../provider/CodexAccountFailover.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
 import { ProjectionTurnRepositoryLive } from "../../persistence/Layers/ProjectionTurns.ts";
 import { ProjectionThreadActivityRepository } from "../../persistence/Services/ProjectionThreadActivities.ts";
@@ -1047,6 +1048,12 @@ const make = Effect.gen(function* () {
   const orchestrationEngine = yield* OrchestrationEngineService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
   const providerService = yield* ProviderService;
+  const codexFailover = yield* Effect.serviceOption(CodexAccountFailover);
+  const quotaFailures = yield* Cache.make<string, boolean>({
+    capacity: 1000,
+    timeToLive: "1 hour",
+    lookup: () => Effect.succeed(false),
+  });
   const projectionThreadMessages = yield* ProjectionThreadMessageRepository;
   const projectionThreadProposedPlans = yield* ProjectionThreadProposedPlanRepository;
   const projectionTurnRepository = yield* ProjectionTurnRepository;
@@ -2431,6 +2438,16 @@ const make = Effect.gen(function* () {
 
       if (event.type === "runtime.error") {
         const runtimeErrorMessage = event.payload.message;
+        const failedTurnId = eventTurnId ?? activeTurnId;
+        if (
+          event.provider === "codex" &&
+          failedTurnId &&
+          !conflictsWithActiveTurn &&
+          (event.payload.code === "codex_usage_limit_exceeded" ||
+            event.payload.code === "subscription_sharing_usage_limit_exceeded")
+        ) {
+          yield* Cache.set(quotaFailures, providerTurnKey(thread.id, failedTurnId), true);
+        }
 
         const shouldApplyRuntimeError = !STRICT_PROVIDER_LIFECYCLE_GUARD
           ? true
@@ -2616,6 +2633,52 @@ const make = Effect.gen(function* () {
           ),
         ),
       ).pipe(Effect.asVoid);
+
+      if (
+        event.type === "turn.completed" &&
+        event.provider === "codex" &&
+        eventTurnId &&
+        shouldApplyThreadLifecycle &&
+        normalizeRuntimeTurnState(event.payload.state) === "failed" &&
+        Option.isSome(codexFailover)
+      ) {
+        const key = providerTurnKey(thread.id, eventTurnId);
+        const quotaFailure = yield* Cache.getOption(quotaFailures, key);
+        yield* Cache.invalidate(quotaFailures, key);
+        if (!Option.getOrElse(quotaFailure, () => false)) return;
+        const shell = yield* projectionSnapshotQuery.getThreadShellById(thread.id);
+        if (
+          Option.isNone(shell) ||
+          (event.providerInstanceId &&
+            event.providerInstanceId !== shell.value.modelSelection.instanceId)
+        )
+          return;
+        const target = yield* codexFailover.value.next(shell.value.modelSelection);
+        if (!target) return;
+        yield* orchestrationEngine.dispatch({
+          type: "thread.meta.update",
+          commandId: CommandId.make(`codex-failover-model:${thread.id}:${eventTurnId}`),
+          threadId: thread.id,
+          modelSelection: target,
+        });
+        // Start a continuation only after the failed turn has fully settled.
+        // Do not replay the original prompt: it may already have executed tools.
+        yield* orchestrationEngine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(`codex-failover:${thread.id}:${eventTurnId}`),
+          threadId: thread.id,
+          modelSelection: target,
+          runtimeMode: shell.value.runtimeMode,
+          interactionMode: shell.value.interactionMode,
+          message: {
+            messageId: MessageId.make(`codex-failover:${thread.id}:${eventTurnId}`),
+            role: "user",
+            text: "The previous Codex account reached its usage limit. Continue from the current conversation and working tree. Check what has already completed; do not repeat completed actions.",
+            attachments: [],
+          },
+          createdAt: now,
+        });
+      }
     });
 
   const processDomainEvent = (_event: TurnStartRequestedDomainEvent) => Effect.void;

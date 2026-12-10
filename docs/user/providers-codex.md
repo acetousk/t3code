@@ -99,6 +99,20 @@ when it resets, when Codex reports them. Send the message again after the reset.
 message also says whether your workspace owner needs to add credits or raise the
 spend limit to continue sooner.
 
+### Automatic account failover (local build)
+
+Set `"codexAccountFailover": true` in the environment's `userdata/settings.json`
+to continue automatically on another signed-in Codex account after a quota or
+rate-limit failure. Accounts must be signed in separately (different ChatGPT
+logins) and offer the selected model. The model, options, permission mode, and conversation are
+preserved. A continuation message asks the next account to inspect existing work
+rather than repeat completed actions.
+
+Exhausted accounts are skipped until their reported reset time, or for one hour
+when no reset is available. If no eligible account remains, the thread stays
+stopped. Set the option to `false` to disable failover. This does not change your
+provider's subscription limits or billing.
+
 ## Send feedback to OpenAI
 
 In an existing Codex thread, send `/feedback` with an optional description, for

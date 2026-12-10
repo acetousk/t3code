@@ -5,7 +5,9 @@ import * as NodeChildProcess from "node:child_process";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
+import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -56,6 +58,7 @@ const encodeCliJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeForgejoPullRequest = Schema.decodeEffect(ForgejoPullRequestSchema);
 
 interface FakeGhScenario {
+  beforePrList?: () => Effect.Effect<void>;
   prListSequence?: string[];
   prListByHeadSelector?: Record<string, string>;
   prListSequenceByHeadSelector?: Record<string, string[]>;
@@ -399,7 +402,7 @@ function createGitHubCliWithFakeGh(scenario: FakeGhScenario = {}): {
           ? scenario.prListByHeadSelector?.[headSelector]
           : undefined;
       const stdout = (mappedQueue ?? mappedStdout ?? prListQueue.shift() ?? "[]") + "\n";
-      return Effect.succeed(fakeGhOutput(stdout));
+      return (scenario.beforePrList?.() ?? Effect.void).pipe(Effect.as(fakeGhOutput(stdout)));
     }
 
     if (args[0] === "pr" && args[1] === "create") {
@@ -2552,6 +2555,67 @@ it.layer(GitManagerTestLayer)("GitManager", (it) => {
       expect(status.pr).toBeNull();
     }),
   );
+
+  for (const hasKnownPr of [false, true]) {
+    it.effect(`status bounds stalled PR lookups with known PR: ${hasKnownPr}`, () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        const branch = "feature/slow-pr";
+        yield* runGit(repoDir, ["checkout", "-b", branch]);
+        const remoteDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", branch]);
+
+        const lookupStarted = yield* Deferred.make<void>();
+        let stall = !hasKnownPr;
+        let lookups = 0;
+        const { manager } = yield* makeManager({
+          ghScenario: {
+            prListSequence: [
+              encodeCliJson([
+                {
+                  number: 214,
+                  title: "Existing PR",
+                  url: "https://github.com/pingdotgg/codething-mvp/pull/214",
+                  baseRefName: "main",
+                  headRefName: branch,
+                },
+              ]),
+            ],
+            beforePrList: () =>
+              Effect.gen(function* () {
+                lookups++;
+                if (stall) {
+                  yield* Deferred.succeed(lookupStarted, undefined);
+                  yield* Effect.never;
+                }
+              }),
+          },
+        });
+
+        if (hasKnownPr) {
+          expect((yield* manager.status({ cwd: repoDir })).pr?.number).toBe(214);
+          yield* manager.invalidateStatus(repoDir);
+          stall = true;
+        }
+        const statusFiber = yield* manager.status({ cwd: repoDir }).pipe(Effect.forkChild);
+        yield* Deferred.await(lookupStarted);
+        yield* TestClock.adjust("3 seconds");
+        const status = yield* Fiber.join(statusFiber);
+        expect(status.refName).toBe(branch);
+        expect(status.hasUpstream).toBe(true);
+        expect(status.pr?.number ?? null).toBe(hasKnownPr ? 214 : null);
+
+        // The timed out lookup is cached with the normal failure backoff.
+        const callsAfterTimeout = lookups;
+        yield* manager.invalidateRemoteStatus(repoDir);
+        const retry = yield* manager.remoteStatus({ cwd: repoDir }, { refreshUpstream: false });
+        expect(retry?.pr?.number ?? null).toBe(hasKnownPr ? 214 : null);
+        expect(lookups).toBe(callsAfterTimeout);
+      }),
+    );
+  }
 
   it.effect("status logs actionable provider detail without exposing the upstream cause", () =>
     Effect.gen(function* () {

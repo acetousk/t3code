@@ -48,6 +48,16 @@ const CedarEmber = Schema.Struct({
   grants: Schema.optional(Schema.Array(Schema.Unknown)),
   next_grant_id: Schema.optional(Schema.NullOr(Schema.String)),
 });
+const UsageWindow = Schema.NullOr(
+  Schema.Struct({
+    utilization: Schema.NullOr(Schema.Number),
+    resets_at: Schema.NullOr(Schema.String),
+  }),
+);
+const UsageWindows = Schema.Struct({
+  five_hour: Schema.optionalKey(UsageWindow),
+  seven_day: Schema.optionalKey(UsageWindow),
+});
 const UsageResponse = Schema.Struct({
   cedar_ember: Schema.optional(Schema.NullOr(Schema.Unknown)),
 });
@@ -162,6 +172,28 @@ const withClaudeHeaders = (token: string, version: string) =>
     "anthropic-beta": "oauth-2025-04-20",
     "user-agent": `claude-cli/${version} (external, cli)`,
   });
+
+/** Fallback when the CLI's get_usage reports a subscription but drops its windows. */
+export const readClaudeUsageWindows = Effect.fn("readClaudeUsageWindows")(
+  function* (configDir: string, version: string) {
+    const token = yield* readAccessToken(configDir);
+    if (!token) return undefined;
+    const client = yield* HttpClient.HttpClient;
+    const response = yield* client.execute(
+      HttpClientRequest.get(`${API_BASE}/api/oauth/usage`, {
+        urlParams: { skip_spend: "1" },
+      }).pipe(withClaudeHeaders(token, version)),
+    );
+    const windows = yield* HttpClientResponse.schemaBodyJson(UsageWindows)(
+      yield* HttpClientResponse.filterStatusOk(response),
+    );
+    return windows.five_hour || windows.seven_day
+      ? { rate_limits_available: true, rate_limits: windows }
+      : undefined;
+  },
+  Effect.timeout("10 seconds"),
+  Effect.orElseSucceed(() => undefined),
+);
 
 /**
  * Reads the banked resets for the login in `configDir`. Any failure reads as

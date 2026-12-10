@@ -940,3 +940,25 @@ describe("GitHubCli.layer", () => {
     }).pipe(Effect.provide(layer)),
   );
 });
+
+describe("parseGitHubToken", () => {
+  it("returns the token from clean output", () => {
+    expect(GitHubCli.parseGitHubToken("gho_abc123\n")).toBe("gho_abc123");
+  });
+
+  it("ignores a status line a gh shim prints before the token", () => {
+    expect(
+      GitHubCli.parseGitHubToken(
+        "mise ~/.config/mise/config.toml tools: gh@2.102.0\ngho_abc123\n",
+      ),
+    ).toBe("gho_abc123");
+  });
+
+  it("refuses output with no token", () => {
+    expect(GitHubCli.parseGitHubToken("\n  \n")).toBe("");
+  });
+
+  it("refuses a token that still contains whitespace", () => {
+    expect(GitHubCli.parseGitHubToken("gho_abc 123\n")).toBe("");
+  });
+});

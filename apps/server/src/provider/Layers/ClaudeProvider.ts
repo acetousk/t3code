@@ -429,6 +429,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   scopedLimitNames?: Ref.Ref<ClaudeScopedLimitNames>,
   /** Banked resets for a subscription login, given the CLI version for the user agent. */
   resolveResetCredits?: (version: string) => Effect.Effect<ServerProviderResetCredits | undefined>,
+  resolveUsageWindows?: (version: string) => Effect.Effect<ClaudeCapabilitiesProbe["usage"]>,
 ): Effect.fn.Return<
   ServerProviderDraft,
   never,
@@ -563,14 +564,20 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       subscriptionType: capabilities.subscriptionType,
       authMethod: capabilities.tokenSource,
     }) ?? apiProviderAuthMetadata(capabilities.apiProvider);
-  const usageLimits = !capabilities.usage
+  // Some CLI versions return available=true with null windows for valid subscriptions.
+  const usage =
+    capabilities.usage?.rate_limits || !capabilities.subscriptionType || !parsedVersion
+      ? capabilities.usage
+      : ((yield* resolveUsageWindows?.(parsedVersion) ?? Effect.succeed(undefined)) ??
+        capabilities.usage);
+  const usageLimits = !usage
     ? makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" })
     : scopedLimitNames
       ? yield* recordClaudeUsageResponse(scopedLimitNames, {
-          response: capabilities.usage,
+          response: usage,
           checkedAt,
         })
-      : claudeUsageResponseToLimits({ response: capabilities.usage, checkedAt }).limits;
+      : claudeUsageResponseToLimits({ response: usage, checkedAt }).limits;
   const resetCredits =
     resolveResetCredits &&
     capabilities.subscriptionType &&

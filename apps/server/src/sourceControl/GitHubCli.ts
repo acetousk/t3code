@@ -222,6 +222,20 @@ export type GitHubCliError = typeof GitHubCliError.Type;
 
 export const isGitHubCliError = Schema.is(GitHubCliError);
 
+/**
+ * The token is the last line `gh auth token` prints. A `gh` shim (a version manager, for one)
+ * can print its own status line to stdout first, and that line must not join the token: a token
+ * with whitespace in it is not a header value, so it is refused rather than sent.
+ */
+export function parseGitHubToken(stdout: string): string {
+  const token = stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .at(-1);
+  return token === undefined || /\s/.test(token) ? "" : token;
+}
+
 export function fromVcsError(
   context: {
     readonly command: "gh";

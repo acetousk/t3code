@@ -134,6 +134,42 @@ effectIt.layer(NodeServices.layer)("readClaudeResetCredits", (it) => {
   );
 });
 
+effectIt.layer(NodeServices.layer)("readClaudeUsageWindows", (it) => {
+  it.effect("reads windows using the selected account's credentials", () =>
+    Effect.gen(function* () {
+      const { configDir } = yield* writeLogin;
+      const windows = {
+        five_hour: { utilization: 20, resets_at: "2026-10-20T09:50:00Z" },
+        seven_day: { utilization: 88, resets_at: "2026-10-23T10:00:00Z" },
+      };
+      const client = HttpClient.make((request) => {
+        expect(request.headers.authorization).toBe("Bearer oauth-token");
+        expect(request.url).toBe("https://api.anthropic.com/api/oauth/usage");
+        expect(UrlParams.toString(request.urlParams)).toBe("skip_spend=1");
+        return Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(windows)));
+      });
+      const usage = yield* ClaudeResetCredits.readClaudeUsageWindows(configDir, "2.1.0").pipe(
+        Effect.provideService(HostProcessPlatform, "linux"),
+        Effect.provideService(HttpClient.HttpClient, client),
+      );
+      expect(usage).toEqual({ rate_limits_available: true, rate_limits: windows });
+    }),
+  );
+
+  it.effect("does not invent windows for failed or empty responses", () =>
+    Effect.gen(function* () {
+      const { configDir } = yield* writeLogin;
+      for (const client of [respond(429, {}), respond(200, {})]) {
+        const usage = yield* ClaudeResetCredits.readClaudeUsageWindows(configDir, "2.1.0").pipe(
+          Effect.provideService(HostProcessPlatform, "linux"),
+          Effect.provideService(HttpClient.HttpClient, client),
+        );
+        expect(usage).toBeUndefined();
+      }
+    }),
+  );
+});
+
 const ClaimBody = Schema.fromJsonString(
   Schema.Struct({ program: Schema.String, grant_id: Schema.String, request_id: Schema.String }),
 );

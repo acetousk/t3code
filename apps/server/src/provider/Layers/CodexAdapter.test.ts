@@ -3058,8 +3058,36 @@ usageLimitLayer("CodexAdapterLive usage limits", (it) => {
       );
       const runtimeError = events.find((event) => event.type === "runtime.error");
       NodeAssert.equal(runtimeError?.payload.message, expected);
+      NodeAssert.equal(runtimeError?.payload.code, "codex_usage_limit_exceeded");
       const completed = events.find((event) => event.type === "turn.completed");
       NodeAssert.equal(completed?.payload.errorMessage, expected);
+    }),
+  );
+
+  it.effect("marks rate-limit failures for account failover", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startUsageLimitRuntime();
+      const eventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      const event = codexUsageLimitTurnFailed("evt-rate-failure");
+      yield* runtime.emit({
+        ...event,
+        payload: {
+          threadId: "thread-1",
+          turn: {
+            id: "turn-limit",
+            items: [],
+            status: "failed",
+            error: { message: "Rate limit", codexErrorInfo: "rateLimitExceeded" },
+          },
+        },
+      });
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      const error = events.find((entry) => entry.type === "runtime.error");
+      NodeAssert.equal(error?.payload.code, "codex_usage_limit_exceeded");
     }),
   );
 

@@ -2820,6 +2820,45 @@ it.layer(Layer.mergeAll(TestNodeServices, ServerSettingsModule.layerTest(), Test
         ),
       );
 
+      it.effect(
+        "falls back for missing subscription windows without replacing working SDK data",
+        () =>
+          Effect.gen(function* () {
+            let reads = 0;
+            for (const sdkWindows of [null, { five_hour: { utilization: 9, resets_at: null } }]) {
+              const status = yield* checkClaudeProviderStatus(
+                defaultClaudeSettings,
+                () =>
+                  Effect.succeed({
+                    email: "main@example.com",
+                    subscriptionType: "pro",
+                    tokenSource: undefined,
+                    apiProvider: "firstParty",
+                    slashCommands: [],
+                    usage: { rate_limits_available: true, rate_limits: sdkWindows },
+                  }),
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                () =>
+                  Effect.sync(() => {
+                    reads++;
+                    return {
+                      rate_limits_available: true,
+                      rate_limits: { five_hour: { utilization: 20, resets_at: null } },
+                    };
+                  }),
+              );
+              assert.strictEqual(status.usageLimits?.windows[0]?.usedPercent, sdkWindows ? 9 : 20);
+            }
+            assert.strictEqual(reads, 1);
+          }).pipe(
+            Effect.provide(mockSpawnerLayer(() => ({ stdout: "1.0.0\n", stderr: "", code: 0 }))),
+          ),
+      );
+
       it.effect("reads banked resets only for subscription logins", () =>
         Effect.gen(function* () {
           const check = (overrides: Partial<TestClaudeCapabilities>) =>

@@ -154,6 +154,7 @@ const PR_LOOKUP_NO_OPEN_PR_CACHE_TTL = Duration.minutes(5);
 const PR_LOOKUP_FAILURE_BASE_TTL = Duration.seconds(20);
 const PR_LOOKUP_FAILURE_MAX_TTL = Duration.minutes(15);
 const PR_LOOKUP_CACHE_CAPACITY = 2_048;
+const STATUS_PR_LOOKUP_TIMEOUT = Duration.seconds(3);
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 
 /**
@@ -1125,7 +1126,22 @@ export const make = Effect.gen(function* () {
         }
         const latest = yield* findLatestPrForHeadContext(cwd, headContext);
         return { latest, headContext };
-      });
+      }).pipe(
+        // Bound the complete lookup, including multiple remote head probes.
+        // Cache timeouts as failures so status reads back off and keep the
+        // last known PR rather than repeatedly waiting on a slow provider.
+        Effect.timeoutOrElse({
+          duration: STATUS_PR_LOOKUP_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              new GitManagerError({
+                operation: "lookupStatusPr",
+                cwd,
+                detail: "Pull request lookup timed out.",
+              }),
+            ),
+        }),
+      );
     },
     {
       capacity: PR_LOOKUP_CACHE_CAPACITY,

@@ -824,6 +824,11 @@ const make = Effect.gen(function* () {
         shouldRestartForModelSelectionChange,
         hasResumeCursor: resumeCursor !== undefined,
       });
+      // Codex holds a writer lock for the resumed thread until its old
+      // app-server exits, even after a quota-failed turn has settled.
+      if (instanceChanged && preferredProvider === "codex") {
+        yield* providerService.stopSession({ threadId });
+      }
       const restartedSession = yield* startProviderSession(
         resumeCursor !== undefined ? { resumeCursor } : undefined,
       );

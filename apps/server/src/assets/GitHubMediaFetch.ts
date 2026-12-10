@@ -84,7 +84,7 @@ const githubToken = Effect.fn("GitHubMediaFetch.githubToken")(function* (input: 
       env: { GH_DEBUG: "" },
     })
     .pipe(
-      Effect.map((output) => output.stdout.trim()),
+      Effect.map((output) => GitHubCli.parseGitHubToken(output.stdout)),
       Effect.orElseSucceed(() => ""),
     );
   // A login or recovered CLI failure must take effect on the next media request.

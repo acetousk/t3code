@@ -1117,13 +1117,15 @@ export const make = Effect.gen(function* () {
       const token =
         pinned !== null
           ? Redacted.value(pinned.token)
-          : (yield* github
-              .execute({
-                cwd: input.cwd,
-                args: ["auth", "token", "--hostname", host],
-                env: { GH_DEBUG: "" },
-              })
-              .pipe(Effect.mapError(unavailable))).stdout.trim();
+          : GitHubCli.parseGitHubToken(
+              (yield* github
+                .execute({
+                  cwd: input.cwd,
+                  args: ["auth", "token", "--hostname", host],
+                  env: { GH_DEBUG: "" },
+                })
+                .pipe(Effect.mapError(unavailable))).stdout,
+            );
       if (!token) return yield* unavailable();
       const key = `${host}:${NodeCrypto.createHash("sha256").update(token).digest("hex")}`;
       const credential = { host, token: Redacted.make(token), credentialFingerprint: key };

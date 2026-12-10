@@ -2413,7 +2413,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               );
               // The failed `turn/completed` repeats this sentence and is answered
               // below; relaying both would show the limit twice.
-              if (errorPayload?.error.codexErrorInfo === "usageLimitExceeded") return;
+              if (
+                errorPayload?.error.codexErrorInfo === "usageLimitExceeded" ||
+                errorPayload?.error.codexErrorInfo === "rateLimitExceeded"
+              )
+                return;
             }
 
             const managedError = options?.resolveRuntime
@@ -2443,13 +2447,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                     class: "provider_error",
                   },
                 };
-              } else if (turnError?.codexErrorInfo === "usageLimitExceeded") {
+              } else if (
+                turnError?.codexErrorInfo === "usageLimitExceeded" ||
+                turnError?.codexErrorInfo === "rateLimitExceeded"
+              ) {
                 usageLimitMessage = codexUsageLimitMessage(rateLimits, event.createdAt);
                 usageLimitError = {
                   ...runtimeEventBase(event, event.threadId),
                   type: "runtime.error",
                   payload: {
                     message: usageLimitMessage,
+                    code: "codex_usage_limit_exceeded",
                     class: "provider_error",
                     ...(turnError.message ? { detail: turnError.message } : {}),
                   },

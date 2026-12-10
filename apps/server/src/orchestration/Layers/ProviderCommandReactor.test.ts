@@ -3340,6 +3340,75 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
+  it("releases the old Codex writer before resuming on another account", async () => {
+    let released = false;
+    const firstStarted = await Effect.runPromise(Deferred.make<void>());
+    const secondStarted = await Effect.runPromise(Deferred.make<void>());
+    const harness = await createHarness({
+      stopSessionEffect: () =>
+        Effect.sync(() => {
+          released = true;
+        }),
+      startSessionEffect: (session) =>
+        Effect.gen(function* () {
+          if (session.providerInstanceId === "codex_work") {
+            expect(released).toBe(true);
+            yield* Deferred.succeed(secondStarted, undefined);
+          } else {
+            yield* Deferred.succeed(firstStarted, undefined);
+          }
+          return session;
+        }),
+    });
+    const threadId = ThreadId.make("thread-1");
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("writer-first-turn"),
+        threadId,
+        message: {
+          messageId: asMessageId("writer-first-message"),
+          role: "user",
+          text: "first",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "full-access",
+        createdAt,
+      }),
+    );
+    await Effect.runPromise(Deferred.await(firstStarted));
+    await harness.drain();
+    expect(harness.startSession).toHaveBeenCalledTimes(1);
+    await Effect.runPromise(
+      harness.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("writer-switch"),
+        threadId,
+        modelSelection: { instanceId: ProviderInstanceId.make("codex_work"), model: "gpt-5-codex" },
+      }),
+    );
+    await Effect.runPromise(harness.engine.dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make("writer-second-turn"),
+      threadId,
+      modelSelection: { instanceId: ProviderInstanceId.make("codex_work"), model: "gpt-5-codex" },
+      message: { messageId: asMessageId("writer-second-message"), role: "user", text: "continue", attachments: [] },
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: "full-access",
+      createdAt,
+    }));
+    await Effect.runPromise(Deferred.await(secondStarted));
+    await harness.drain();
+    expect(harness.stopSession).toHaveBeenCalledTimes(1);
+    expect(harness.startSession).toHaveBeenCalledTimes(2);
+    expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({
+      providerInstanceId: "codex_work",
+      resumeCursor: { opaque: "resume-1" },
+    });
+  });
+
   it("restarts the provider session when runtime mode is updated on the thread", async () => {
     const harness = await createHarness();
     const now = "2026-01-01T00:00:00.000Z";

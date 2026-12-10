@@ -10,6 +10,7 @@ import {
   ProviderRuntimeEvent,
   ProviderSession,
   ProviderInstanceId,
+  type ModelSelection,
 } from "@t3tools/contracts";
 import {
   ApprovalRequestId,
@@ -63,6 +64,7 @@ import {
   splitBufferedAssistantText,
 } from "./ProviderRuntimeIngestion.ts";
 import { DEFAULT_THREAD_TITLE } from "../threadTitles.ts";
+import { CodexAccountFailover } from "../../provider/CodexAccountFailover.ts";
 import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
 import { ProviderRuntimeIngestionService } from "../Services/ProviderRuntimeIngestion.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -270,6 +272,7 @@ describe("ProviderRuntimeIngestion", () => {
     serverSettings?: Partial<ServerSettings>;
     threadTitle?: string;
     workspaceSubdirectory?: string;
+    failover?: CodexAccountFailover["Service"]["next"];
     isGitRepository?: CheckpointStore.CheckpointStore["Service"]["isGitRepository"];
   }) {
     const repositoryRoot = makeTempDir("t3-provider-project-");
@@ -322,6 +325,11 @@ describe("ProviderRuntimeIngestion", () => {
     };
     const layer = ProviderRuntimeIngestionLive.pipe(
       Layer.provide(Layer.succeed(Clock.Clock, shiftedClock)),
+      Layer.provide(
+        Layer.succeed(CodexAccountFailover, {
+          next: options?.failover ?? (() => Effect.succeed(undefined)),
+        }),
+      ),
       Layer.provideMerge(orchestrationLayer),
       Layer.provideMerge(ingestionProjectionSnapshotLayer),
       // Single shared liveness instance across ingestion (writer), the
@@ -439,6 +447,55 @@ describe("ProviderRuntimeIngestion", () => {
       drain,
     };
   }
+
+  it.each([
+    "codex_usage_limit_exceeded",
+    "subscription_sharing_usage_limit_exceeded",
+    "unrelated_error",
+  ])("continues on a second account only after a quota-failed turn settles: %s", async (code) => {
+    const attempts: ModelSelection[] = [];
+    const harness = await createHarness({
+      failover: (current) =>
+        Effect.sync(() => {
+          attempts.push(current);
+          return { ...current, instanceId: ProviderInstanceId.make("codex-a2") };
+        }),
+    });
+    const base = {
+      provider: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      threadId: asThreadId("thread-1"),
+      turnId: asTurnId("limited-turn"),
+      createdAt: "2026-01-01T00:01:00.000Z",
+    };
+    await harness.emitAndDrain([
+      { ...base, eventId: asEventId("limited-start"), type: "turn.started", payload: {} },
+      {
+        ...base,
+        eventId: asEventId("limited-error"),
+        type: "runtime.error",
+        payload: { message: "Usage limit", code },
+      },
+    ]);
+    expect(attempts).toHaveLength(0);
+    const completed = {
+      ...base,
+      eventId: asEventId("limited-completed"),
+      type: "turn.completed",
+      payload: { state: "failed", errorMessage: "Usage limit" },
+    };
+    await harness.emitAndDrain([completed]);
+    await harness.emitAndDrain([completed]);
+    const shouldSwitch = code !== "unrelated_error";
+    expect(attempts).toHaveLength(shouldSwitch ? 1 : 0);
+    const thread = (await harness.readModel()).threads[0]!;
+    expect(thread.modelSelection.instanceId).toBe(shouldSwitch ? "codex-a2" : "codex");
+    const continuations = thread.messages.filter((message) =>
+      message.id.startsWith("codex-failover:"),
+    );
+    expect(continuations).toHaveLength(shouldSwitch ? 1 : 0);
+    if (shouldSwitch) expect(continuations[0]?.text).toContain("do not repeat completed actions");
+  });
 
   it("maps turn started/completed events into thread session updates", async () => {
     const harness = await createHarness();
