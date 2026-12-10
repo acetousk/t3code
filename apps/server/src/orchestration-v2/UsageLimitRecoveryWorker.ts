@@ -2,6 +2,7 @@ import { CommandId, MessageId, type OrchestrationV2Command } from "@t3tools/cont
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as CodexAccountFailover from "../provider/CodexAccountFailover.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -71,10 +72,11 @@ export function limitRecoveryCommand(
   };
 }
 
-const makeSweep = Effect.gen(function* () {
+export const makeSweep = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const failover = yield* CodexAccountFailover.CodexAccountFailover;
   return Effect.fn("UsageLimitRecoveryWorker.sweep")(function* () {
     const preferences = yield* settings.getSettings;
     const now = yield* DateTime.now;
@@ -82,9 +84,52 @@ const makeSweep = Effect.gen(function* () {
       now,
       autoResume: preferences.autoResumeLimitedThreads,
       snooze: preferences.snoozeLimitedThreads,
+      accountFailover: preferences.codexAccountFailover,
     });
     const nowMs = DateTime.toEpochMillis(now);
     for (const thread of candidates) {
+      if (preferences.codexAccountFailover) {
+        const shell = yield* projections.getThreadShell(thread.id);
+        if (
+          shell?.status === "failed" &&
+          shell.latestRunId === thread.latestRunId &&
+          shell.lastErrorClass === "usage_limit" &&
+          shell.pendingRuntimeRequest === null &&
+          shell.archivedAt === null &&
+          shell.settledOverride !== "settled" &&
+          (shell.snoozedUntil == null || DateTime.toEpochMillis(shell.snoozedUntil) <= nowMs)
+        ) {
+          const target = yield* failover.next(shell.modelSelection);
+          if (target) {
+            const identity = `codex-failover:${shell.id}:${shell.latestRunId}`;
+            // One guarded dispatch changes accounts and continues the latest failed run.
+            // The original prompt may already have executed tools, so never replay it.
+            yield* threads
+              .dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(identity),
+                messageId: MessageId.make(identity),
+                threadId: shell.id,
+                manualContinuationOfRunId: shell.latestRunId!,
+                modelSelection: target,
+                text: "The previous Codex account reached its usage limit. Continue from the current conversation and working tree. Check what has already completed; do not repeat completed actions.",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "user",
+                creationSource: "server",
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("orchestration-v2.account-failover.dispatch-failed", {
+                    threadId: shell.id,
+                    cause,
+                  }),
+                ),
+              );
+            continue;
+          }
+        }
+      }
       const command = limitRecoveryCommand(
         thread,
         preferences.autoResumeLimitedThreads,

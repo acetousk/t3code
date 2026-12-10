@@ -10,8 +10,12 @@
  * @module usage
  */
 import * as Schema from "effect/Schema";
-
-import { ForwardCompatibleArray, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  ForwardCompatibleArray,
+  NonNegativeInt,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 
 /**
  * Bumped whenever the shape of {@link UsageSummary} changes incompatibly. The
@@ -108,6 +112,8 @@ export type UsageCategoryCost = typeof UsageCategoryCost.Type;
  * to `costUsd`.
  */
 export const UsageBucket = Schema.Struct({
+  /** Present only in a thread-scoped summary. */
+  agentRole: Schema.optional(Schema.Literals(["main", "subagent"])),
   day: UsageDay,
   hourStart: Schema.optional(TrimmedNonEmptyString),
   provider: UsageProviderKind,
@@ -209,6 +215,8 @@ export const UsagePricing = Schema.Struct({
 export type UsagePricing = typeof UsagePricing.Type;
 
 export const UsageSummaryInput = Schema.Struct({
+  /** Restricts usage to this chat and its descendant subagents, excluding forks. */
+  threadId: Schema.optional(ThreadId),
   /** Inclusive first day of the window, in `timeZone`. */
   sinceDay: UsageDay,
   /** Inclusive last day of the window, in `timeZone`. */
@@ -234,6 +242,9 @@ export const UsageSummaryInput = Schema.Struct({
 export type UsageSummaryInput = typeof UsageSummaryInput.Type;
 
 export const UsageSummary = Schema.Struct({
+  /** Echoed to distinguish thread-scoped results from older servers' global totals. */
+  threadId: Schema.optional(ThreadId),
+  threadUsageIncomplete: Schema.optional(Schema.Boolean),
   contractVersion: Schema.Number,
   readAt: Schema.String,
   timeZone: TrimmedNonEmptyString,

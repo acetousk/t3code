@@ -442,6 +442,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["command menu dollar $ slash /"],
   },
   {
+    id: "thread-usage-panel",
+    title: "Chat usage panel",
+    to: "/settings/general",
+    searchTerms: ["usage cost api estimate cache miss subagents details panel tokens"],
+  },
+  {
     id: "composer-rich-text",
     title: "Rich text composer",
     to: "/settings/general",

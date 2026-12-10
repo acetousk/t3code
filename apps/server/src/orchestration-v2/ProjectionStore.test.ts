@@ -3437,6 +3437,39 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           (row) => row.id === threadId,
         ),
       );
+      // Account failover is immediate and does not require a reported reset time.
+      const failoverOptions = { ...recoveryOptions, accountFailover: true };
+      assert.equal(
+        (yield* store.getLimitRecoveryCandidates(failoverOptions)).find(
+          (row) => row.id === threadId,
+        )?.latestRunId,
+        original.id,
+      );
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:no-reset"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...limitItem, failure: { ...limitItem.failure, resetAt: undefined } },
+      });
+      assert.isUndefined(
+        (yield* store.getLimitRecoveryCandidates({ ...recoveryOptions, autoResume: true })).find(
+          (row) => row.id === threadId,
+        ),
+      );
+      assert.equal(
+        (yield* store.getLimitRecoveryCandidates(failoverOptions)).find(
+          (row) => row.id === threadId,
+        )?.latestRunId,
+        original.id,
+      );
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:restore-reset"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: limitItem,
+      });
       const reset = DateTime.makeUnsafe(limitItem.failure.resetAt);
       const recovery = {
         runId: original.id,

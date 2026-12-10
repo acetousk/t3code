@@ -6,6 +6,13 @@ desktop when the terminal is not focused. Customize `usage.open` in
 
 ## Understand your usage
 
+On web and desktop, open a chat's details panel to see estimated API cost for that
+chat and its subagents, including nested subagents. Forked chats are separate.
+The figures refresh every 30 seconds while the panel is visible, or when you
+refresh them manually. Cache miss is the share of input tokens that were not read
+from cache, including cache writes. Partial usage means some sessions or model
+prices are unavailable; totals depend on the history retained on the server.
+
 **Usage** combines Codex, Claude Code, Grok Build, OpenCode, Antigravity, Pi, and Cursor history
 from your connected environments. It shows token use, cache savings, model breakdowns, and estimated API-equivalent
 cost, split by token type and by speed. These estimates are not your subscription bill.

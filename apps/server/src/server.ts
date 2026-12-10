@@ -256,6 +256,7 @@ const layerBackground = BackgroundPolicy.layer.pipe(
 );
 
 const layerUsage = UsageService.layer.pipe(
+  Layer.provide(SqlitePersistence.layerConfig),
   Layer.provide(
     Layer.mergeAll(
       AntigravityUsage.layer,

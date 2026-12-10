@@ -18,6 +18,7 @@ import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as CodexAccountFailover from "../provider/CodexAccountFailover.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -28,7 +29,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Scheduler from "./Scheduler.ts";
 
-it.effect.each(["on time", "after restart"])(
+it.effect.each(["on time", "after restart", "account failover"])(
   "runs Scheduled Tasks and a persisted limit retry through the same scheduler %s",
   (scenario) =>
     Effect.gen(function* () {
@@ -39,7 +40,10 @@ it.effect.each(["on time", "after restart"])(
         projectId: ProjectId.make("project:test"),
         title: "Limited",
         providerInstanceId: ProviderInstanceId.make("codex"),
-        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
         runtimeMode: "full-access",
         interactionMode: "default",
         createdBy: "user",
@@ -83,11 +87,24 @@ it.effect.each(["on time", "after restart"])(
       if (scenario === "after restart") {
         yield* TestClock.adjust("65 seconds");
       }
-      const current = yield* Ref.make(thread);
+      const current = yield* Ref.make(
+        scenario === "account failover"
+          ? { ...thread, usageLimitResetAt: null, limitRecovery: null }
+          : thread,
+      );
       const commands = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
       const receipts = yield* Queue.unbounded<"task" | "retry">();
       const layerDependencies = Layer.mergeAll(
         NodeCrypto.layer,
+        Layer.succeed(CodexAccountFailover.CodexAccountFailover, {
+          next: (selection) => {
+            assert.deepEqual(selection, thread.modelSelection);
+            return Effect.succeed({
+              ...selection,
+              instanceId: ProviderInstanceId.make("codex-a2"),
+            });
+          },
+        }),
         Layer.mock(ThreadLaunchService.ThreadLaunchService)({
           launch: () =>
             Queue.offer(receipts, "task").pipe(
@@ -105,16 +122,36 @@ it.effect.each(["on time", "after restart"])(
             ),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getThreadShell: () => Ref.get(current),
           getLimitRecoveryCandidates: () =>
             Ref.get(current).pipe(
               Effect.map((shell) => (shell.status === "failed" ? [shell] : [])),
             ),
         }),
         Layer.mock(ServerSettings.ServerSettingsService)({
-          getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+          getSettings: Effect.succeed({
+            ...DEFAULT_SERVER_SETTINGS,
+            codexAccountFailover: scenario === "account failover",
+          }),
         }),
         Layer.mock(SecretRequests.SecretRequests)({}),
       );
+      if (scenario === "account failover") {
+        yield* Effect.gen(function* () {
+          const sweep = yield* UsageLimitRecoveryWorker.makeSweep;
+          yield* sweep();
+          yield* sweep();
+          const delivered = yield* Ref.get(commands);
+          assert.equal(delivered.length, 1);
+          expect(delivered[0]).toMatchObject({
+            type: "message.dispatch",
+            manualContinuationOfRunId: thread.latestRunId,
+            modelSelection: { ...thread.modelSelection, instanceId: "codex-a2" },
+            attachments: [],
+          });
+        }).pipe(Effect.provide(layerDependencies));
+        return;
+      }
       const layerWorkers = Layer.mergeAll(
         ScheduledTasks.layer,
         UsageLimitRecoveryWorker.layer,

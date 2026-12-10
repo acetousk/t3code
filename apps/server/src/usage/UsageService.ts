@@ -46,6 +46,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -60,6 +61,7 @@ import type {
   UsageRecord,
 } from "@t3tools/provider-core/server/usage";
 import { resolveModelAliases, UsageAggregator } from "./usageAggregation.ts";
+import { readThreadUsageScope } from "./threadUsageScope.ts";
 import { createOverrideRateTable, parseRateTable, type RateTable } from "./usagePricing.ts";
 import {
   listTranscriptFiles,
@@ -228,6 +230,7 @@ export const make = Effect.gen(function* () {
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const httpClient = yield* HttpClient.HttpClient;
   const hostEnvironment = yield* HostProcess.Environment;
+  const sql = yield* SqlClient.SqlClient;
   // The readers yield their own services; scans run them against this context.
   const readerContext = yield* Effect.context<BuiltInUsageReadersEnv>();
 
@@ -652,13 +655,14 @@ export const make = Effect.gen(function* () {
     settings: ServerSettingsValue,
     retentionCutoffMs: number,
     awaitRefresh: boolean,
+    providers?: ReadonlySet<UsageProviderKind>,
   ) {
     const dirs = yield* resolveTranscriptDirs(settings, retentionCutoffMs).pipe(
       Effect.provideContext(readerContext),
     );
 
     const scans = Effect.forEach(
-      scanReaders,
+      scanReaders.filter(({ reader }) => providers === undefined || providers.has(reader.provider)),
       ({ driver, reader }) =>
         usageInstances(driver, settings)
           .pipe(
@@ -690,7 +694,13 @@ export const make = Effect.gen(function* () {
     // time, so open files stay at `TRANSCRIPT_READ_CONCURRENCY`. The result
     // keeps this order, since aggregation keeps the first copy of a duplicate.
     const [transcripts, scanDirs] = yield* Effect.all(
-      [Effect.forEach(dirs, (dir) => scanTranscriptDir(dir, windowStartMs)), scans],
+      [
+        Effect.forEach(
+          dirs.filter((dir) => providers === undefined || providers.has(dir.provider)),
+          (dir) => scanTranscriptDir(dir, windowStartMs),
+        ),
+        scans,
+      ],
       { concurrency: "unbounded" },
     );
     const scanned: readonly ScannedDir[] = [...transcripts, ...scanDirs.flat()];
@@ -733,6 +743,35 @@ export const make = Effect.gen(function* () {
     }
 
     const startedAtMs = yield* Clock.currentTimeMillis;
+    const scope =
+      input.threadId === undefined
+        ? null
+        : yield* readThreadUsageScope(input.threadId).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+            Effect.mapError(
+              (cause) =>
+                new UsageReadError({
+                  reason: "scanFailed",
+                  detail: "Could not read chat usage scope",
+                  cause,
+                }),
+            ),
+          );
+    const sessionRoles = new Map<string, "main" | "subagent">();
+    const scopedProviders = new Set<UsageProviderKind>();
+    let threadUsageIncomplete = scope !== null && scope.length === 0;
+    for (const session of scope ?? []) {
+      const provider = BUILT_IN_USAGE_DRIVERS.find((driver) => driver.driverKind === session.driver)
+        ?.usage?.provider;
+      if (provider === undefined || session.nativeId === null) {
+        threadUsageIncomplete = true;
+        continue;
+      }
+      const key = `${provider}:${session.nativeId}`;
+      scopedProviders.add(provider);
+      if (sessionRoles.get(key) !== "main") sessionRoles.set(key, session.role);
+    }
+    const matchedSessions = new Set<string>();
     yield* ensureScanCacheLoaded;
 
     const hostId = NodeOS.hostname();
@@ -754,12 +793,18 @@ export const make = Effect.gen(function* () {
     const [, scannedDirs] = yield* Effect.all(
       [
         ensureRates(false),
-        collectDirs(windowStartMs, settings, retentionCutoffMs, input.awaitRefresh === true),
+        collectDirs(
+          windowStartMs,
+          settings,
+          retentionCutoffMs,
+          input.awaitRefresh === true,
+          scope === null ? undefined : scopedProviders,
+        ),
       ],
       { concurrency: 2 },
     );
 
-    const aggregator = new UsageAggregator({
+    const aggregationOptions: ConstructorParameters<typeof UsageAggregator>[0] = {
       timeZone: input.timeZone,
       sinceDay: input.sinceDay,
       untilDay: input.untilDay,
@@ -768,7 +813,11 @@ export const make = Effect.gen(function* () {
       rates,
       priceOverrides: createOverrideRateTable(settings.usagePriceOverrides),
       modelAliases: resolveModelAliases(settings.usageModelAliases),
-    });
+    };
+    const aggregator = new UsageAggregator(aggregationOptions);
+    const mainAggregator = scope === null ? aggregator : new UsageAggregator(aggregationOptions);
+    const subagentAggregator =
+      scope === null ? aggregator : new UsageAggregator(aggregationOptions);
 
     const sources: UsageSource[] = [];
 
@@ -812,6 +861,9 @@ export const make = Effect.gen(function* () {
         scannedFiles += 1;
         const eventOccurrences = new Map<string, number>();
         for (const record of file.records) {
+          const sessionKey = scope === null ? null : `${record.provider}:${record.sessionId}`;
+          const role = sessionKey === null ? undefined : sessionRoles.get(sessionKey);
+          if (scope !== null && role === undefined) continue;
           let usageRecord = record;
           if (
             sharedSessionProviders.has(record.provider) &&
@@ -833,8 +885,20 @@ export const make = Effect.gen(function* () {
           }
           // Only sessions contributing in-window count; the mtime slack can
           // admit boundary files whose records fall outside the range.
-          if (aggregator.add(usageRecord, dir) && record.sessionId.length > 0) {
+          // Claude's subagent files retain the parent session ID.
+          const isSubagent =
+            scope !== null &&
+            (role === "subagent" ||
+              (record.provider === "claude" && file.path.split(path.sep).includes("subagents")));
+          // De-duplicate before splitting roles, so a copied record cannot
+          // contribute once to the main chat and once to a subagent.
+          if (!aggregator.add(usageRecord, dir)) continue;
+          if (scope !== null) {
+            (isSubagent ? subagentAggregator : mainAggregator).add(usageRecord, dir);
+          }
+          if (record.sessionId.length > 0) {
             sessionIds.add(record.sessionId);
+            if (sessionKey !== null) matchedSessions.add(sessionKey);
           }
         }
       }
@@ -857,17 +921,36 @@ export const make = Effect.gen(function* () {
     const pruned = pruneScanCache(fileCache, retentionCutoffMs);
     if (pruned > 0) cacheDirty = true;
 
-    const aggregated = aggregator.finish();
+    const buckets =
+      scope === null
+        ? aggregator.finish().buckets
+        : [
+            ...mainAggregator
+              .finish()
+              .buckets.map((bucket) => ({ ...bucket, agentRole: "main" as const })),
+            ...subagentAggregator
+              .finish()
+              .buckets.map((bucket) => ({ ...bucket, agentRole: "subagent" as const })),
+          ];
     const readAt = yield* DateTime.now;
     const finishedAtMs = yield* Clock.currentTimeMillis;
 
     return {
+      ...(input.threadId === undefined
+        ? {}
+        : {
+            threadId: input.threadId,
+            threadUsageIncomplete:
+              threadUsageIncomplete ||
+              matchedSessions.size < sessionRoles.size ||
+              sources.some((source) => source.status !== "ok" && source.status !== "missing"),
+          }),
       contractVersion: USAGE_CONTRACT_VERSION,
       readAt: DateTime.formatIso(readAt),
       timeZone: input.timeZone,
       sinceDay: input.sinceDay,
       untilDay: input.untilDay,
-      buckets: aggregated.buckets,
+      buckets,
       sources,
       pricing: pricing(),
       scanDurationMs: Math.max(0, finishedAtMs - startedAtMs),
@@ -890,6 +973,7 @@ export const make = Effect.gen(function* () {
       input.resolution ?? "day",
       input.sinceTime ?? null,
       input.untilTime ?? null,
+      input.threadId ?? null,
       settings,
       // A waiting read must never share a scan that answers with `refreshing`.
       input.awaitRefresh === true,

@@ -627,6 +627,9 @@ export function useSettingsRestore(onRestored?: () => void) {
       ...(settings.contextWindowMeterEnabled !== DEFAULT_UNIFIED_SETTINGS.contextWindowMeterEnabled
         ? ["Context window indicator"]
         : []),
+      ...(settings.threadUsagePanelEnabled !== DEFAULT_UNIFIED_SETTINGS.threadUsagePanelEnabled
+        ? ["Chat usage panel"]
+        : []),
       ...(settings.responseStreamingMode !== DEFAULT_UNIFIED_SETTINGS.responseStreamingMode
         ? ["Response streaming"]
         : []),
@@ -698,6 +701,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.proactivePanelsEnabled,
       settings.environmentIdentificationMode,
       settings.contextWindowMeterEnabled,
+      settings.threadUsagePanelEnabled,
       settings.fontFamilyCode,
       settings.fontFamilyComposer,
       settings.fontFamilySans,
@@ -813,6 +817,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       sendShortcut: DEFAULT_UNIFIED_SETTINGS.sendShortcut,
       followUpBehavior: DEFAULT_UNIFIED_SETTINGS.followUpBehavior,
       contextWindowMeterEnabled: DEFAULT_UNIFIED_SETTINGS.contextWindowMeterEnabled,
+      threadUsagePanelEnabled: DEFAULT_UNIFIED_SETTINGS.threadUsagePanelEnabled,
       environmentIdentificationMode: DEFAULT_UNIFIED_SETTINGS.environmentIdentificationMode,
       glassOpacity: DEFAULT_UNIFIED_SETTINGS.glassOpacity,
       panelAnimationDurationMs: DEFAULT_UNIFIED_SETTINGS.panelAnimationDurationMs,
@@ -2742,6 +2747,33 @@ export function GeneralSettingsPanel() {
                 updateSettings({ proactivePanelsEnabled: Boolean(checked) })
               }
               aria-label="Proactive panels"
+            />
+          }
+        />
+
+        <SettingsRow
+          {...searchableSetting("thread-usage-panel")}
+          description="Show estimated API cost and cache-miss rate for this chat and its subagents in the details panel."
+          resetAction={
+            settings.threadUsagePanelEnabled !==
+            DEFAULT_UNIFIED_SETTINGS.threadUsagePanelEnabled ? (
+              <SettingResetButton
+                label="chat usage panel"
+                onClick={() =>
+                  updateSettings({
+                    threadUsagePanelEnabled: DEFAULT_UNIFIED_SETTINGS.threadUsagePanelEnabled,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <Switch
+              checked={settings.threadUsagePanelEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ threadUsagePanelEnabled: Boolean(checked) })
+              }
+              aria-label="Chat usage panel"
             />
           }
         />

@@ -14,6 +14,7 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ThreadId,
   UsageDay,
   type UsageSource,
   type UsageSummaryInput,
@@ -28,6 +29,8 @@ import * as Context from "effect/Context";
 import * as Layer from "effect/Layer";
 import * as Scheduler from "effect/Scheduler";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
@@ -128,6 +131,7 @@ const layerService = (input: {
   layerCursorUsageAccounts(
     CursorAccountReader.layer.pipe(Layer.provide(CursorKeychain.layer)),
   ).pipe(
+    Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
     Layer.provideMerge(AntigravityUsage.layer),
     Layer.provideMerge(ProviderHostLive.layer),
     Layer.provideMerge(Layer.mock(BackgroundPolicy.BackgroundPolicy)({})),
@@ -270,6 +274,126 @@ function cursorSource(summary: { readonly sources: readonly UsageSource[] }) {
 }
 
 describe("UsageService", () => {
+  it.effect(
+    "scopes chat costs to main, native and nested subagents, excluding forks and unrelated sessions",
+    () =>
+      Effect.gen(function* () {
+        const env = yield* setup;
+        yield* Effect.promise(async () => {
+          await NodeFSP.writeFile(
+            env.transcript,
+            [
+              claudeLine(1, 2),
+              claudeLine(2, 3).replace("session-1", "child-session"),
+              claudeLine(3, 5).replace("session-1", "nested-session"),
+              claudeLine(4, 7).replace("session-1", "fork-session"),
+              claudeLine(5, 11).replace("session-1", "unrelated-session"),
+              claudeLine(6, 13).replace("session-1", "native-session"),
+            ].join(""),
+          );
+          const dir = NodePath.join(NodePath.dirname(env.transcript), "session-1", "subagents");
+          await NodeFSP.mkdir(dir, { recursive: true });
+          await NodeFSP.writeFile(NodePath.join(dir, "agent-native.jsonl"), claudeLine(7, 17));
+        });
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          // Only the identity columns are needed; no conversation payload is read.
+          yield* sql`CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, payload_json TEXT)`;
+          yield* sql`CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT, thread_id TEXT, owner_node_id TEXT, driver TEXT, payload_json TEXT)`;
+          yield* sql`CREATE TABLE orchestration_v2_projection_nodes (node_id TEXT, thread_id TEXT)`;
+          yield* sql`CREATE TABLE orchestration_v2_projection_subagents (thread_id TEXT, child_thread_id TEXT, provider_thread_id TEXT, driver TEXT)`;
+          for (const [id, parent, relationship] of [
+            ["main", null, null],
+            ["child", "main", "subagent"],
+            ["nested", "child", "subagent"],
+            ["fork", "main", "fork"],
+            ["unrelated", null, null],
+          ]) {
+            yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES (${id!}, ${JSON.stringify({ lineage: { parentThreadId: parent, relationshipToParent: relationship } })})`;
+          }
+          for (const [id, owner, session] of [
+            ["main-provider", "main", "session-1"],
+            ["child-provider", "child", "child-session"],
+            ["nested-provider", "nested", "nested-session"],
+            ["fork-provider", "fork", "fork-session"],
+            ["unrelated-provider", "unrelated", "unrelated-session"],
+            ["native-provider", null, "native-session"],
+          ]) {
+            yield* sql`INSERT INTO orchestration_v2_projection_provider_threads VALUES (${id!}, ${owner ?? null}, NULL, 'claudeAgent', ${JSON.stringify({ nativeThreadRef: { nativeId: session } })})`;
+          }
+          yield* sql`INSERT INTO orchestration_v2_projection_subagents VALUES ('main', NULL, 'native-provider', 'claudeAgent')`;
+          const service = yield* UsageService.make;
+          const scoped = yield* service.readSummary({ ...WINDOW, threadId: ThreadId.make("main") });
+          assert.equal(scoped.threadId, "main");
+          assert.equal(scoped.threadUsageIncomplete, false);
+          assert.equal(totalOutputTokens(scoped), 40);
+          assert.equal(
+            totalOutputTokens({ buckets: scoped.buckets.filter((b) => b.agentRole === "main") }),
+            2,
+          );
+          assert.equal(
+            totalOutputTokens({
+              buckets: scoped.buckets.filter((b) => b.agentRole === "subagent"),
+            }),
+            38,
+          );
+          assert.equal(
+            scoped.buckets.reduce((sum, b) => sum + b.unpricedRecords, 0),
+            0,
+          );
+          assert.approximately(
+            scoped.buckets.reduce((sum, b) => sum + b.costUsd, 0),
+            0.13,
+            1e-10,
+          );
+          const all = yield* service.readSummary(WINDOW);
+          assert.equal(totalOutputTokens(all), 58);
+          assert.isTrue(all.buckets.every((b) => b.agentRole === undefined));
+          const child = yield* service.readSummary({ ...WINDOW, threadId: ThreadId.make("child") });
+          assert.equal(totalOutputTokens(child), 8);
+          assert.equal(
+            totalOutputTokens({ buckets: child.buckets.filter((b) => b.agentRole === "main") }),
+            3,
+          );
+          yield* Effect.promise(() =>
+            NodeFSP.appendFile(
+              NodePath.join(
+                NodePath.dirname(env.transcript),
+                "session-1",
+                "subagents",
+                "agent-native.jsonl",
+              ),
+              claudeLine(1, 2),
+            ),
+          );
+          const copied = yield* service.readSummary({ ...WINDOW, threadId: ThreadId.make("main") });
+          assert.equal(totalOutputTokens(copied), 40);
+          yield* sql`INSERT INTO orchestration_v2_projection_subagents VALUES ('main', NULL, NULL, 'unsupported-driver')`;
+          const partial = yield* service.readSummary({
+            ...WINDOW,
+            threadId: ThreadId.make("main"),
+          });
+          assert.equal(partial.threadUsageIncomplete, true);
+          assert.equal(totalOutputTokens(partial), 40);
+          const unknown = yield* service.readSummary({
+            ...WINDOW,
+            threadId: ThreadId.make("missing"),
+          });
+          assert.equal(unknown.buckets.length, 0);
+          assert.equal(unknown.threadUsageIncomplete, true);
+        }).pipe(
+          Effect.provide(
+            layerService({
+              ...env,
+              prefix: "thread-usage",
+              ratesDocument: {
+                "claude-fable-5": { input_cost_per_token: 0.001, output_cost_per_token: 0.002 },
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
   it.live(
     "reads Pi per-model usage and auxiliary costs once across forks and repeated entries",
     () =>
